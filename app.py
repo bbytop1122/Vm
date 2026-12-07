@@ -13,7 +13,7 @@ app = Flask(__name__)
 BACKEND = os.environ.get("BACKEND", "api").lower()  # api | cli
 DEFAULT_MACHINE_ID = os.environ.get("MACHINE_ID", "instabox-vm")
 API_URL = os.environ.get("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
-API_KEY = os.environ.get("INSTABOX_API_KEY", "")
+API_KEY = os.environ.get("INSTABOX_API_KEY", "ibk_bjr2n7wgybkeqyf4xbstgbhbn5dzwpfvlrbnyqpijsvctfey3rwq")
 CLI_BIN = os.environ.get("CLI_BIN", "instabox")
 
 HTML_TEMPLATE = """
