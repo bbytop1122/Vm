@@ -10,7 +10,24 @@ import uuid
 from flask import Flask, jsonify, render_template_string, request
 
 app = Flask(__name__)
+from collections import deque
+import traceback
 
+DEBUG_LOGS = deque(maxlen=250)
+DEBUG_LOGS_LOCK = threading.Lock()
+
+
+def add_log(level: str, source: str, message: str, detail: str = "") -> None:
+    entry = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "level": level.upper(),
+        "source": source,
+        "message": message,
+        "detail": detail,
+    }
+    with DEBUG_LOGS_LOCK:
+        DEBUG_LOGS.appendleft(entry)
+    print(f"[{entry['time']}] [{entry['level']}] {source}: {message}", flush=True)
 # --- API Credentials & Endpoints (override via env vars recommended) ---
 INSTABOX_API_URL = os.environ.get("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
 INSTABOX_API_KEY = os.environ.get(
