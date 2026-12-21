@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import threading
@@ -8,33 +7,27 @@ import time
 import traceback
 import urllib.error
 import urllib.request
-import uuid
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
-# --- API Credentials & Endpoints (override via env vars recommended) ---
-INSTABOX_API_URL = os.environ.get("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
-INSTABOX_API_KEY = os.environ.get(
-    "INSTABOX_API_KEY",
-    "ibk_bjr2n7wgybkeqyf4xbstgbhbn5dzwpfvlrbnyqpijsvctfey3rwq",
-)
-
-ZODE_API_URL = os.environ.get("ZODE_API_URL", "https://api.zode.dev").rstrip("/")
-ZODE_API_KEY = os.environ.get(
-    "ZODE_API_KEY",
-    "zode_tok_4da44df76732e908039151065d096b9fe3fa945a683168b5c3bdeeb4d230d032",
-)
-
+# --- Prized Dev Configuration (override via env vars recommended) ---
 PRIZED_API_URL = os.environ.get("PRIZED_API_URL", "https://api.prized.dev").rstrip("/")
 PRIZED_API_KEY = os.environ.get(
     "PRIZED_API_KEY",
     "dcp_eebe97a7e6921ff2939d40db5953f0c9995699c8e6063e56",
 )
+PRIZED_LIST_PATHS = [
+    p.strip()
+    for p in os.environ.get("PRIZED_LIST_PATHS", "/v1/vms,/v1/machines,/v1/sandboxes").split(",")
+    if p.strip()
+]
 
 HTTP_TIMEOUT_SEC = float(os.environ.get("HTTP_TIMEOUT_SEC", "6"))
 KEEPALIVE_INTERVAL_SEC = int(os.environ.get("TUNNEL_KEEPALIVE_SEC", "20"))
-LOG_FILE_PATH = os.environ.get("DEBUG_LOG_FILE", "app_debug.log")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE_PATH = os.environ.get("DEBUG_LOG_FILE", os.path.join(BASE_DIR, "app_debug.log"))
+BOOKMARKS_FILE_PATH = os.environ.get("PRIZED_BOOKMARKS_FILE", os.path.join(BASE_DIR, "prized_vms.json"))
 
 # --- In-Memory Ring Buffer + File Debugger ---
 DEBUG_LOGS = deque(maxlen=500)
@@ -61,6 +54,43 @@ def add_log(level: str, source: str, message: str, detail: str = "") -> None:
     print(f"[{entry['time']}] [{entry['level']}] {source}: {message}", flush=True)
 
 
+# --- Bookmarked Prized VMs (Fallback when list endpoint is empty/unavailable) ---
+BOOKMARKS_LOCK = threading.Lock()
+
+
+def load_bookmarks() -> list[dict]:
+    with BOOKMARKS_LOCK:
+        if not os.path.exists(BOOKMARKS_FILE_PATH):
+            return []
+        try:
+            with open(BOOKMARKS_FILE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, list) else []
+        except Exception as exc:
+            add_log("ERROR", "bookmarks", f"Failed to read {BOOKMARKS_FILE_PATH}: {exc}", traceback.format_exc())
+            return []
+
+
+def save_bookmark(vm_id: str, name: str = "") -> list[dict]:
+    vm_id = vm_id.strip()
+    name = (name or vm_id).strip()
+    with BOOKMARKS_LOCK:
+        items = []
+        if os.path.exists(BOOKMARKS_FILE_PATH):
+            try:
+                with open(BOOKMARKS_FILE_PATH, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, list):
+                    items = raw
+            except Exception:
+                items = []
+        items = [x for x in items if x.get("id") != vm_id]
+        items.append({"id": vm_id, "name": name, "status": "saved", "details": "Saved ID"})
+        with open(BOOKMARKS_FILE_PATH, "w", encoding="utf-8") as fh:
+            json.dump(items, fh, indent=2)
+        return items
+
+
 # --- Keep-Alive Tunnel Registry ---
 TUNNELS_LOCK = threading.Lock()
 TUNNELS: dict[str, dict] = {}
@@ -71,7 +101,7 @@ HTML_TEMPLATE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Unified VM Manager (InstaBox + Zode + Prized Dev)</title>
+  <title>Prized Dev VM Manager</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -83,7 +113,6 @@ HTML_TEMPLATE = """
       --red: #ef4444;
       --blue: #3b82f6;
       --amber: #f59e0b;
-      --purple: #a855f7;
       --cyan: #06b6d4;
       --slate: #475569;
     }
@@ -92,7 +121,7 @@ HTML_TEMPLATE = """
       margin: 0; background: var(--bg); color: var(--text);
       display: flex; justify-content: center; padding: 36px 16px;
     }
-    .container { width: 100%; max-width: 1120px; }
+    .container { width: 100%; max-width: 1100px; }
     .card {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 22px; margin-bottom: 20px;
@@ -107,19 +136,17 @@ HTML_TEMPLATE = """
     }
     .badge.running { background: rgba(34, 197, 94, 0.15); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.4); }
     .badge.stopped { background: rgba(239, 68, 68, 0.15); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.4); }
-    .badge.instabox { background: rgba(59, 130, 246, 0.15); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.4); }
-    .badge.zode { background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.4); }
     .badge.prized { background: rgba(6, 182, 212, 0.15); color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.4); }
     .row-input { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
-    select, input {
+    input {
       padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--bg); color: var(--text); font-size: 0.92rem;
+      background: var(--bg); color: var(--text); font-size: 0.92rem; flex: 1; min-width: 190px;
     }
-    input { flex: 1; min-width: 200px; }
     input.port-input { flex: 0 0 130px; min-width: 110px; }
     button, a.btn-link {
       padding: 8px 13px; border: none; border-radius: 8px; font-weight: 600;
-      font-size: 0.84rem; cursor: pointer; transition: opacity 0.15s; text-decoration: none; display: inline-flex; align-items: center;
+      font-size: 0.84rem; cursor: pointer; transition: opacity 0.15s; text-decoration: none;
+      display: inline-flex; align-items: center;
     }
     button:hover, a.btn-link:hover { opacity: 0.9; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -170,12 +197,12 @@ HTML_TEMPLATE = """
     <div class="card">
       <div class="header">
         <div>
-          <h1>Unified VM Manager</h1>
-          <div class="meta">Connected providers: <strong>InstaBox</strong>, <strong>Zode Dev</strong> &amp; <strong>Prized Dev</strong></div>
+          <h1>Prized Dev VM Manager</h1>
+          <div class="meta">Provider: <span class="badge prized">Prized Dev</span> &middot; Base URL: <span class="mono">{{ api_url }}</span></div>
         </div>
         <div class="nav-actions">
           <a class="btn-link btn-ghost" href="/logs">Debugger (/logs)</a>
-          <button id="refreshBtn" class="btn-status" onclick="loadAllVms()">Refresh All VMs</button>
+          <button id="refreshBtn" class="btn-status" onclick="loadVms()">Refresh VMs</button>
         </div>
       </div>
 
@@ -183,16 +210,15 @@ HTML_TEMPLATE = """
         <table>
           <thead>
             <tr>
-              <th>Provider</th>
               <th>Name</th>
-              <th>Machine / Box ID</th>
+              <th>VM ID</th>
               <th>Status</th>
               <th>Details</th>
               <th>Actions</th>
             </tr>
           </thead>
           <tbody id="vmTableBody">
-            <tr><td colspan="6" class="meta">Loading instances from InstaBox, Zode &amp; Prized Dev...</td></tr>
+            <tr><td colspan="5" class="meta">Loading Prized Dev VMs...</td></tr>
           </tbody>
         </table>
       </div>
@@ -223,7 +249,7 @@ HTML_TEMPLATE = """
       <div class="header">
         <div>
           <h2>Terminal &mdash; <span id="termTargetLabel" class="mono">none</span></h2>
-          <div class="meta">Execute remote commands on the selected VM / sandbox</div>
+          <div class="meta">Execute remote commands on the selected Prized Dev VM</div>
         </div>
         <div class="cell-actions">
           <button class="btn-ghost" onclick="clearTerminal()">Clear</button>
@@ -242,18 +268,15 @@ HTML_TEMPLATE = """
 
     <div class="card">
       <div class="header">
-        <h2>Direct Instance Control</h2>
+        <h2>Direct VM Control &amp; Bookmark</h2>
       </div>
       <div class="row-input">
-        <select id="providerSelect">
-          <option value="instabox">InstaBox</option>
-          <option value="zode">Zode Dev</option>
-          <option value="prized">Prized Dev</option>
-        </select>
-        <input id="machineId" type="text" placeholder="Enter Machine / Sandbox ID" />
+        <input id="vmId" type="text" placeholder="Enter Prized Dev VM ID" />
+        <input id="vmName" type="text" placeholder="Optional label (for Save ID)" style="max-width: 220px;" />
+        <button class="btn-ghost" onclick="saveVmId()">Save ID</button>
         <button class="btn-start" onclick="sendAction('start')">Start</button>
         <button class="btn-stop" onclick="sendAction('stop')">Stop</button>
-        <button class="btn-ghost" onclick="sendAction('status')">Inspect</button>
+        <button class="btn-status" onclick="sendAction('status')">Inspect</button>
         <button class="btn-term" onclick="openTerminalFromBar()">&gt;_ Terminal</button>
         <button class="btn-tunnel" onclick="openTunnelFromBar()">Tunnel</button>
       </div>
@@ -262,7 +285,7 @@ HTML_TEMPLATE = """
   </div>
 
   <script>
-    let activeTerm = { provider: null, id: null, name: null };
+    let activeTerm = { id: null, name: null };
     let activeTunnel = { id: null, name: null };
     let tunnelPollTimer = null;
     let cmdHistory = [];
@@ -277,13 +300,6 @@ HTML_TEMPLATE = """
         .replace(/"/g, '&quot;');
     }
 
-    function providerBadgeHtml(provider) {
-      const p = String(provider || '').toLowerCase();
-      if (p === 'zode') return '<span class="badge zode">Zode Dev</span>';
-      if (p === 'prized') return '<span class="badge prized">Prized Dev</span>';
-      return '<span class="badge instabox">InstaBox</span>';
-    }
-
     function statusBadgeHtml(rawStatus) {
       const s = String(rawStatus || 'unknown');
       const low = s.toLowerCase();
@@ -293,37 +309,32 @@ HTML_TEMPLATE = """
       return `<span class="${cls}">${escapeHtml(s)}</span>`;
     }
 
-    function renderVmRows(machines) {
+    function renderVmRows(vms) {
       const tbody = document.getElementById('vmTableBody');
-      if (!Array.isArray(machines) || machines.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="meta">No VMs or sandboxes found across InstaBox, Zode, or Prized Dev. Use Direct Instance Control or open <a href="/logs" style="color:#60a5fa;">/logs</a>.</td></tr>';
+      if (!Array.isArray(vms) || vms.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="meta">No Prized Dev VMs listed. Enter a VM ID below and click <strong>Save ID</strong>, or check <a href="/logs" style="color:#60a5fa;">/logs</a>.</td></tr>';
         return;
       }
 
-      tbody.innerHTML = machines.map(vm => {
-        const provider = vm.provider || 'instabox';
+      tbody.innerHTML = vms.map(vm => {
         const id = vm.id || '';
         const name = vm.name || id || 'Unnamed';
         const status = vm.status || 'unknown';
         const details = vm.details || '—';
-        const tunnelBtn = provider === 'prized'
-          ? `<button class="btn-tunnel" onclick="openTunnel('${escapeHtml(id)}', '${escapeHtml(name)}')">Tunnel</button>`
-          : '';
 
         return `
           <tr>
-            <td>${providerBadgeHtml(provider)}</td>
             <td><strong>${escapeHtml(name)}</strong></td>
             <td class="mono">${escapeHtml(id)}</td>
             <td>${statusBadgeHtml(status)}</td>
             <td class="meta">${escapeHtml(details)}</td>
             <td>
               <div class="cell-actions">
-                <button class="btn-start" onclick="sendAction('start', '${escapeHtml(provider)}', '${escapeHtml(id)}')">Start</button>
-                <button class="btn-stop" onclick="sendAction('stop', '${escapeHtml(provider)}', '${escapeHtml(id)}')">Stop</button>
-                <button class="btn-ghost" onclick="sendAction('status', '${escapeHtml(provider)}', '${escapeHtml(id)}')">Inspect</button>
-                <button class="btn-term" onclick="openTerminal('${escapeHtml(provider)}', '${escapeHtml(id)}', '${escapeHtml(name)}')">&gt;_ Terminal</button>
-                ${tunnelBtn}
+                <button class="btn-start" onclick="sendAction('start', '${escapeHtml(id)}')">Start</button>
+                <button class="btn-stop" onclick="sendAction('stop', '${escapeHtml(id)}')">Stop</button>
+                <button class="btn-ghost" onclick="sendAction('status', '${escapeHtml(id)}')">Inspect</button>
+                <button class="btn-term" onclick="openTerminal('${escapeHtml(id)}', '${escapeHtml(name)}')">&gt;_ Terminal</button>
+                <button class="btn-tunnel" onclick="openTunnel('${escapeHtml(id)}', '${escapeHtml(name)}')">Tunnel</button>
               </div>
             </td>
           </tr>
@@ -331,7 +342,7 @@ HTML_TEMPLATE = """
       }).join('');
     }
 
-    async function loadAllVms() {
+    async function loadVms() {
       if (isLoadingVms) return;
       isLoadingVms = true;
 
@@ -339,8 +350,8 @@ HTML_TEMPLATE = """
       const tbody = document.getElementById('vmTableBody');
       const warnBox = document.getElementById('providerWarnings');
       refreshBtn.disabled = true;
-      tbody.innerHTML = '<tr><td colspan="6" class="meta">Refreshing VMs from InstaBox, Zode &amp; Prized Dev...</td></tr>';
-      warnBox.textContent = '';
+      tbody.innerHTML = '<tr><td colspan="5" class="meta">Loading Prized Dev VMs...</td></tr>';
+      warnBox.innerHTML = '';
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
@@ -352,21 +363,17 @@ HTML_TEMPLATE = """
         try {
           data = text ? JSON.parse(text) : {};
         } catch {
-          throw new Error(`Non-JSON response (HTTP ${res.status}): ${text.slice(0, 160)}`);
+          throw new Error(`Non-JSON response (HTTP ${res.status}): ${text.slice(0, 180)}`);
         }
 
-        renderVmRows(data.machines || []);
+        renderVmRows(data.vms || []);
         const notices = [];
         if (Array.isArray(data.errors) && data.errors.length > 0) notices.push(...data.errors);
-        if (data.durations_ms) {
-          notices.push(
-            'Latency: ' + Object.entries(data.durations_ms).map(([k, v]) => `${k}=${v}ms`).join(', ')
-          );
-        }
+        if (typeof data.duration_ms === 'number') notices.push(`Latency: ${data.duration_ms}ms`);
         warnBox.innerHTML = notices.map(n => `<div>${escapeHtml(n)}</div>`).join('');
       } catch (err) {
         const msg = err.name === 'AbortError' ? 'Request timed out after 12s' : err.message;
-        tbody.innerHTML = `<tr><td colspan="6" style="color:#ef4444;">Failed to load VMs: ${escapeHtml(msg)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="color:#ef4444;">Failed to load VMs: ${escapeHtml(msg)}</td></tr>`;
       } finally {
         clearTimeout(timeoutId);
         refreshBtn.disabled = false;
@@ -374,50 +381,62 @@ HTML_TEMPLATE = """
       }
     }
 
-    async function sendAction(action, targetProvider = null, targetId = null) {
-      const providerSel = document.getElementById('providerSelect');
-      const input = document.getElementById('machineId');
-      const provider = (targetProvider || providerSel.value).trim();
-      const machineId = (targetId || input.value).trim();
+    async function saveVmId() {
+      const id = document.getElementById('vmId').value.trim();
+      const name = document.getElementById('vmName').value.trim();
       const output = document.getElementById('output');
-
-      if (!machineId) {
-        output.textContent = 'Error: Please enter or select a Machine / Sandbox ID.';
+      if (!id) {
+        output.textContent = 'Error: Enter a VM ID to save.';
         return;
       }
+      const res = await fetch('/api/vms/bookmark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, name })
+      });
+      const data = await res.json();
+      output.textContent = JSON.stringify(data, null, 2);
+      await loadVms();
+    }
 
-      providerSel.value = provider;
-      input.value = machineId;
-      output.textContent = `[${provider}] Running '${action}' on ${machineId}...`;
+    async function sendAction(action, targetId = null) {
+      const input = document.getElementById('vmId');
+      const vmId = (targetId || input.value).trim();
+      const output = document.getElementById('output');
+      if (!vmId) {
+        output.textContent = 'Error: Please enter or select a VM ID.';
+        return;
+      }
+      input.value = vmId;
+      output.textContent = `[prized] Running '${action}' on ${vmId}...`;
 
       try {
         const res = await fetch(`/api/vm/${action}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider, machine_id: machineId })
+          body: JSON.stringify({ vm_id: vmId })
         });
         const data = await res.json();
         output.textContent = JSON.stringify(data, null, 2);
-        await loadAllVms();
+        await loadVms();
       } catch (err) {
         output.textContent = 'Request failed: ' + err.message;
       }
     }
 
+    /* --- Prized Dev Tunnel Controls --- */
     function openTunnelFromBar() {
-      const id = document.getElementById('machineId').value.trim();
+      const id = document.getElementById('vmId').value.trim();
       if (!id) {
         document.getElementById('output').textContent = 'Error: Enter a Prized Dev VM ID first.';
         return;
       }
-      document.getElementById('providerSelect').value = 'prized';
       openTunnel(id, id);
     }
 
     function openTunnel(id, name) {
       activeTunnel = { id, name };
-      document.getElementById('providerSelect').value = 'prized';
-      document.getElementById('machineId').value = id;
+      document.getElementById('vmId').value = id;
       document.getElementById('tunnelTargetLabel').textContent = `${name} (${id})`;
       document.getElementById('tunnelCard').style.display = 'block';
       refreshTunnelStatus();
@@ -447,7 +466,7 @@ HTML_TEMPLATE = """
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ machine_id: activeTunnel.id, port })
+          body: JSON.stringify({ vm_id: activeTunnel.id, port })
         });
         const data = await res.json();
         box.textContent = JSON.stringify(data, null, 2);
@@ -463,7 +482,7 @@ HTML_TEMPLATE = """
         const res = await fetch('/api/prized/tunnel/stop', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ machine_id: activeTunnel.id })
+          body: JSON.stringify({ vm_id: activeTunnel.id })
         });
         const data = await res.json();
         box.textContent = JSON.stringify(data, null, 2);
@@ -476,7 +495,7 @@ HTML_TEMPLATE = """
       if (!activeTunnel.id) return;
       const box = document.getElementById('tunnelStatusBox');
       try {
-        const res = await fetch(`/api/prized/tunnel/status?machine_id=${encodeURIComponent(activeTunnel.id)}`);
+        const res = await fetch(`/api/prized/tunnel/status?vm_id=${encodeURIComponent(activeTunnel.id)}`);
         const data = await res.json();
         if (data.tunnel && data.tunnel.port) {
           document.getElementById('tunnelPortInput').value = data.tunnel.port;
@@ -487,25 +506,23 @@ HTML_TEMPLATE = """
       }
     }
 
+    /* --- Terminal Controls --- */
     function openTerminalFromBar() {
-      const provider = document.getElementById('providerSelect').value.trim();
-      const id = document.getElementById('machineId').value.trim();
+      const id = document.getElementById('vmId').value.trim();
       if (!id) {
-        document.getElementById('output').textContent = 'Error: Enter a Machine / Sandbox ID first.';
+        document.getElementById('output').textContent = 'Error: Enter a Prized Dev VM ID first.';
         return;
       }
-      openTerminal(provider, id, id);
+      openTerminal(id, id);
     }
 
-    function openTerminal(provider, id, name) {
-      activeTerm = { provider, id, name };
-      document.getElementById('providerSelect').value = provider;
-      document.getElementById('machineId').value = id;
-      document.getElementById('termTargetLabel').textContent = `${provider.toUpperCase()} / ${name} (${id})`;
+    function openTerminal(id, name) {
+      activeTerm = { id, name };
+      document.getElementById('vmId').value = id;
+      document.getElementById('termTargetLabel').textContent = `${name} (${id})`;
       document.getElementById('terminalCard').style.display = 'block';
-
       const screen = document.getElementById('termScreen');
-      screen.innerHTML = `<div class="meta">Connected to ${escapeHtml(provider)} instance <strong>${escapeHtml(id)}</strong>. Enter a shell command below.</div>\n`;
+      screen.innerHTML = `<div class="meta">Connected to Prized Dev VM <strong>${escapeHtml(id)}</strong>. Enter a shell command below.</div>\n`;
       document.getElementById('termInput').focus();
     }
 
@@ -526,7 +543,6 @@ HTML_TEMPLATE = """
     async function runTerminalCommand(event) {
       event.preventDefault();
       if (!activeTerm.id) return;
-
       const input = document.getElementById('termInput');
       const runBtn = document.getElementById('termRunBtn');
       const command = input.value.trim();
@@ -539,16 +555,11 @@ HTML_TEMPLATE = """
       runBtn.disabled = true;
 
       appendTerminalLine(`<span class="term-cmd-line">$ ${escapeHtml(command)}</span>`);
-
       try {
         const res = await fetch('/api/vm/exec', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            provider: activeTerm.provider,
-            machine_id: activeTerm.id,
-            command
-          })
+          body: JSON.stringify({ vm_id: activeTerm.id, command })
         });
         const data = await res.json();
         if (!data.ok) {
@@ -579,7 +590,7 @@ HTML_TEMPLATE = """
       }
     });
 
-    window.addEventListener('DOMContentLoaded', loadAllVms);
+    window.addEventListener('DOMContentLoaded', loadVms);
   </script>
 </body>
 </html>
@@ -591,7 +602,7 @@ LOGS_HTML_TEMPLATE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Debug Logs — Unified VM Manager</title>
+  <title>Debug Logs — Prized Dev VM Manager</title>
   <style>
     * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     body { margin: 0; background: #020617; color: #e2e8f0; padding: 20px; }
@@ -628,7 +639,7 @@ LOGS_HTML_TEMPLATE = """
       const data = await res.json();
       const box = document.getElementById('list');
       if (!data.logs.length) {
-        box.innerHTML = '<div class="meta">No logs yet. Trigger /api/vms or an action on the dashboard.</div>';
+        box.innerHTML = '<div class="meta">No logs yet.</div>';
         return;
       }
       box.innerHTML = data.logs.map(l => `
@@ -651,28 +662,27 @@ LOGS_HTML_TEMPLATE = """
 """
 
 
-def http_json(method: str, url: str, api_key: str, extra_headers: dict | None = None, body: dict | None = None):
+def http_json(method: str, path: str, body: dict | None = None):
+    url = f"{PRIZED_API_URL}{path}"
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {PRIZED_API_KEY}",
+        "X-API-Key": PRIZED_API_KEY,
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    if extra_headers:
-        headers.update(extra_headers)
-
     data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
-            raw = resp.read().decode("utf-8").strip()
+            raw = resp.read().decode("utf-8", errors="replace").strip()
             ms = int((time.monotonic() - t0) * 1000)
-            add_log("INFO", "http", f"{method} {url} -> {resp.status} ({ms}ms)", raw[:800])
+            add_log("INFO", "http", f"{method} {url} -> {resp.status} ({ms}ms)", raw[:1000])
             return json.loads(raw) if raw else {"message": "Success"}
     except urllib.error.HTTPError as exc:
         ms = int((time.monotonic() - t0) * 1000)
         detail = exc.read().decode("utf-8", errors="replace").strip()
-        add_log("ERROR", "http", f"{method} {url} -> HTTP {exc.code} ({ms}ms)", f"{detail[:1000]}\n\n{traceback.format_exc()}")
+        add_log("ERROR", "http", f"{method} {url} -> HTTP {exc.code} ({ms}ms)", f"{detail[:1200]}\n\n{traceback.format_exc()}")
         raise RuntimeError(f"HTTP {exc.code}: {detail[:180]}") from exc
     except Exception as exc:
         ms = int((time.monotonic() - t0) * 1000)
@@ -680,11 +690,24 @@ def http_json(method: str, url: str, api_key: str, extra_headers: dict | None = 
         raise RuntimeError(f"Connection failed: {exc}") from exc
 
 
+def prized_request(method: str, candidate_paths: list[str], body: dict | None = None):
+    last_err = None
+    for path in candidate_paths:
+        try:
+            return http_json(method, path, body=body)
+        except Exception as exc:
+            last_err = exc
+            msg = str(exc)
+            if "HTTP 404" not in msg and "HTTP 405" not in msg:
+                raise
+    raise last_err or RuntimeError("No matching Prized Dev endpoint succeeded.")
+
+
 def extract_items(payload) -> list[dict]:
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in ("machines", "sandboxes", "boxes", "instances", "workspaces", "vms", "data", "items", "results"):
+        for key in ("vms", "machines", "sandboxes", "boxes", "instances", "data", "items", "results"):
             if isinstance(payload.get(key), list):
                 return payload[key]
         if "id" in payload or "name" in payload:
@@ -703,72 +726,11 @@ def format_details(item: dict) -> str:
     return " · ".join(str(p) for p in parts if p) or "—"
 
 
-def fetch_instabox_vms() -> list[dict]:
-    if not INSTABOX_API_KEY:
-        return []
-    raw = http_json(
-        "GET",
-        f"{INSTABOX_API_URL}/v1/machines",
-        INSTABOX_API_KEY,
-        {"X-API-Key": INSTABOX_API_KEY},
-    )
-    items = extract_items(raw)
-    return [
-        {
-            "provider": "instabox",
-            "id": vm.get("id") or vm.get("machine_id") or vm.get("name") or "",
-            "name": vm.get("name") or vm.get("id") or "Unnamed",
-            "status": vm.get("status") or vm.get("state") or "unknown",
-            "details": format_details(vm),
-        }
-        for vm in items
-    ]
-
-
-def provider_request(base_url: str, api_key: str, provider_label: str, method: str, candidate_paths: list[str], body: dict | None = None):
-    last_err = None
-    for path in candidate_paths:
-        try:
-            return http_json(
-                method,
-                f"{base_url}{path}",
-                api_key,
-                {"X-API-Key": api_key},
-                body=body,
-            )
-        except Exception as exc:
-            last_err = exc
-            msg = str(exc)
-            if "HTTP 404" not in msg and "HTTP 405" not in msg:
-                raise
-    raise last_err or RuntimeError(f"No matching {provider_label} API endpoint succeeded.")
-
-
-def fetch_zode_vms() -> list[dict]:
-    if not ZODE_API_KEY:
-        return []
-    raw = provider_request(ZODE_API_URL, ZODE_API_KEY, "Zode", "GET", ["/v1/sandboxes", "/v1/boxes", "/v1/machines"])
-    items = extract_items(raw)
-    return [
-        {
-            "provider": "zode",
-            "id": vm.get("id") or vm.get("sandbox_id") or vm.get("box_id") or vm.get("name") or "",
-            "name": vm.get("name") or vm.get("id") or "Unnamed",
-            "status": vm.get("status") or vm.get("state") or "unknown",
-            "details": format_details(vm),
-        }
-        for vm in items
-    ]
-
-
 def fetch_prized_vms() -> list[dict]:
-    if not PRIZED_API_KEY:
-        return []
-    raw = provider_request(PRIZED_API_URL, PRIZED_API_KEY, "Prized Dev", "GET", ["/v1/vms", "/v1/machines", "/v1/sandboxes"])
+    raw = prized_request("GET", PRIZED_LIST_PATHS)
     items = extract_items(raw)
     return [
         {
-            "provider": "prized",
             "id": vm.get("id") or vm.get("vm_id") or vm.get("machine_id") or vm.get("name") or "",
             "name": vm.get("name") or vm.get("id") or "Unnamed",
             "status": vm.get("status") or vm.get("state") or "unknown",
@@ -778,16 +740,13 @@ def fetch_prized_vms() -> list[dict]:
     ]
 
 
-def prized_open_tunnel_remote(machine_id: str, port: int):
-    return provider_request(
-        PRIZED_API_URL,
-        PRIZED_API_KEY,
-        "Prized Dev",
+def prized_open_tunnel_remote(vm_id: str, port: int):
+    return prized_request(
         "POST",
         [
-            f"/v1/vms/{machine_id}/tunnels",
-            f"/v1/vms/{machine_id}/tunnel",
-            f"/v1/machines/{machine_id}/tunnels",
+            f"/v1/vms/{vm_id}/tunnels",
+            f"/v1/vms/{vm_id}/tunnel",
+            f"/v1/machines/{vm_id}/tunnels",
         ],
         body={"port": port, "keep_alive": True},
     )
@@ -803,44 +762,44 @@ def extract_tunnel_url(raw) -> str | None:
     return None
 
 
-def tunnel_keepalive_worker(machine_id: str, port: int, stop_event: threading.Event):
+def tunnel_keepalive_worker(vm_id: str, port: int, stop_event: threading.Event):
     while not stop_event.wait(KEEPALIVE_INTERVAL_SEC):
         with TUNNELS_LOCK:
-            entry = TUNNELS.get(machine_id)
+            entry = TUNNELS.get(vm_id)
             if not entry or not entry.get("active") or entry.get("port") != port:
                 break
         try:
-            raw = prized_open_tunnel_remote(machine_id, port)
+            raw = prized_open_tunnel_remote(vm_id, port)
             url = extract_tunnel_url(raw)
             with TUNNELS_LOCK:
-                if machine_id in TUNNELS:
-                    TUNNELS[machine_id]["status"] = "alive"
-                    TUNNELS[machine_id]["last_heartbeat"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    TUNNELS[machine_id]["last_error"] = None
+                if vm_id in TUNNELS:
+                    TUNNELS[vm_id]["status"] = "alive"
+                    TUNNELS[vm_id]["last_heartbeat"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    TUNNELS[vm_id]["last_error"] = None
                     if url:
-                        TUNNELS[machine_id]["url"] = url
+                        TUNNELS[vm_id]["url"] = url
         except Exception as exc:
-            add_log("ERROR", "tunnel", f"Keep-alive failed for {machine_id}:{port}: {exc}", traceback.format_exc())
+            add_log("ERROR", "tunnel", f"Keep-alive failed for {vm_id}:{port}: {exc}", traceback.format_exc())
             with TUNNELS_LOCK:
-                if machine_id in TUNNELS:
-                    TUNNELS[machine_id]["status"] = "reconnecting"
-                    TUNNELS[machine_id]["reconnect_attempts"] += 1
-                    TUNNELS[machine_id]["last_error"] = str(exc)
+                if vm_id in TUNNELS:
+                    TUNNELS[vm_id]["status"] = "reconnecting"
+                    TUNNELS[vm_id]["reconnect_attempts"] += 1
+                    TUNNELS[vm_id]["last_error"] = str(exc)
 
 
-def start_prized_tunnel(machine_id: str, port: int, is_retunnel: bool = False) -> dict:
+def start_prized_tunnel(vm_id: str, port: int, is_retunnel: bool = False) -> dict:
     with TUNNELS_LOCK:
-        old = TUNNELS.get(machine_id)
+        old = TUNNELS.get(vm_id)
         if old and old.get("stop_event"):
             old["stop_event"].set()
 
-    raw = prized_open_tunnel_remote(machine_id, port)
+    raw = prized_open_tunnel_remote(vm_id, port)
     url = extract_tunnel_url(raw)
     stop_event = threading.Event()
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
 
     entry = {
-        "machine_id": machine_id,
+        "vm_id": vm_id,
         "port": port,
         "active": True,
         "status": "alive",
@@ -853,10 +812,10 @@ def start_prized_tunnel(machine_id: str, port: int, is_retunnel: bool = False) -
         "stop_event": stop_event,
     }
     with TUNNELS_LOCK:
-        TUNNELS[machine_id] = entry
+        TUNNELS[vm_id] = entry
 
-    threading.Thread(target=tunnel_keepalive_worker, args=(machine_id, port, stop_event), daemon=True).start()
-    add_log("INFO", "tunnel", f"{'Re-tunneled' if is_retunnel else 'Started'} {machine_id}:{port}")
+    threading.Thread(target=tunnel_keepalive_worker, args=(vm_id, port, stop_event), daemon=True).start()
+    add_log("INFO", "tunnel", f"{'Re-tunneled' if is_retunnel else 'Started'} {vm_id}:{port}")
     return {k: v for k, v in entry.items() if k != "stop_event"}
 
 
@@ -873,6 +832,12 @@ def parse_exec_output(raw) -> tuple[str, str]:
     return json.dumps(raw, indent=2), ""
 
 
+@app.before_request
+def log_incoming_request():
+    if request.path not in ("/api/logs", "/favicon.ico"):
+        add_log("INFO", "req", f"{request.method} {request.path} from {request.remote_addr}")
+
+
 @app.errorhandler(Exception)
 def handle_unhandled_exception(exc: Exception):
     tb = traceback.format_exc()
@@ -884,7 +849,7 @@ def handle_unhandled_exception(exc: Exception):
 
 @app.get("/")
 def index():
-    return render_template_string(HTML_TEMPLATE)
+    return render_template_string(HTML_TEMPLATE, api_url=PRIZED_API_URL)
 
 
 @app.get("/favicon.ico")
@@ -935,77 +900,80 @@ def api_logs_clear():
 
 
 @app.get("/api/vms")
-def list_all_vms():
-    providers = {
-        "instabox": fetch_instabox_vms,
-        "zode": fetch_zode_vms,
-        "prized": fetch_prized_vms,
-    }
-    machines = []
+def list_vms():
+    t0 = time.monotonic()
     errors = []
-    durations_ms = {}
+    vms = []
+    try:
+        vms = fetch_prized_vms()
+    except Exception as exc:
+        add_log("ERROR", "vms", f"Prized Dev list failed: {exc}", traceback.format_exc())
+        errors.append(f"Prized Dev: {exc}")
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = {}
-        started = {}
-        for name, fn in providers.items():
-            started[name] = time.monotonic()
-            futures[pool.submit(fn)] = name
+    bookmarks = load_bookmarks()
+    seen_ids = {v.get("id") for v in vms if v.get("id")}
+    for bm in bookmarks:
+        if bm.get("id") and bm["id"] not in seen_ids:
+            vms.append(bm)
 
-        for fut in as_completed(futures, timeout=max(HTTP_TIMEOUT_SEC + 2, 8)):
-            name = futures[fut]
-            durations_ms[name] = int((time.monotonic() - started[name]) * 1000)
-            try:
-                machines.extend(fut.result(timeout=1))
-            except Exception as exc:
-                add_log("ERROR", "vms", f"Provider {name} failed: {exc}", traceback.format_exc())
-                errors.append(f"{name}: {exc}")
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    return jsonify({"ok": True, "vms": vms, "errors": errors, "duration_ms": duration_ms})
 
-    return jsonify({"ok": True, "machines": machines, "errors": errors, "durations_ms": durations_ms})
+
+@app.post("/api/vms/bookmark")
+def api_bookmark_vm():
+    payload = request.get_json(silent=True) or {}
+    vm_id = (payload.get("id") or "").strip()
+    name = (payload.get("name") or "").strip()
+    if not vm_id:
+        return jsonify({"ok": False, "error": "id is required"}), 400
+    items = save_bookmark(vm_id, name)
+    add_log("INFO", "bookmarks", f"Saved VM ID {vm_id} ({name or vm_id})")
+    return jsonify({"ok": True, "bookmarks": items})
 
 
 @app.post("/api/prized/tunnel/start")
 def api_prized_tunnel_start():
     payload = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
+    vm_id = (payload.get("vm_id") or "").strip()
     try:
         port = int(payload.get("port"))
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Valid numeric port is required"}), 400
-    if not machine_id or not (1 <= port <= 65535):
-        return jsonify({"ok": False, "error": "machine_id and port (1-65535) are required"}), 400
+    if not vm_id or not (1 <= port <= 65535):
+        return jsonify({"ok": False, "error": "vm_id and port (1-65535) are required"}), 400
     try:
-        return jsonify({"ok": True, "tunnel": start_prized_tunnel(machine_id, port, is_retunnel=False)})
+        return jsonify({"ok": True, "tunnel": start_prized_tunnel(vm_id, port, is_retunnel=False)})
     except Exception as exc:
-        add_log("ERROR", "tunnel", f"Start failed for {machine_id}:{port}: {exc}", traceback.format_exc())
+        add_log("ERROR", "tunnel", f"Start failed for {vm_id}:{port}: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.post("/api/prized/tunnel/retunnel")
 def api_prized_tunnel_retunnel():
     payload = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
+    vm_id = (payload.get("vm_id") or "").strip()
     try:
         port = int(payload.get("port"))
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Valid numeric port is required"}), 400
-    if not machine_id or not (1 <= port <= 65535):
-        return jsonify({"ok": False, "error": "machine_id and port (1-65535) are required"}), 400
+    if not vm_id or not (1 <= port <= 65535):
+        return jsonify({"ok": False, "error": "vm_id and port (1-65535) are required"}), 400
     try:
-        return jsonify({"ok": True, "action": "retunnel", "tunnel": start_prized_tunnel(machine_id, port, is_retunnel=True)})
+        return jsonify({"ok": True, "action": "retunnel", "tunnel": start_prized_tunnel(vm_id, port, is_retunnel=True)})
     except Exception as exc:
-        add_log("ERROR", "tunnel", f"Re-tunnel failed for {machine_id}:{port}: {exc}", traceback.format_exc())
+        add_log("ERROR", "tunnel", f"Re-tunnel failed for {vm_id}:{port}: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.post("/api/prized/tunnel/stop")
 def api_prized_tunnel_stop():
     payload = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
-    if not machine_id:
-        return jsonify({"ok": False, "error": "machine_id is required"}), 400
+    vm_id = (payload.get("vm_id") or "").strip()
+    if not vm_id:
+        return jsonify({"ok": False, "error": "vm_id is required"}), 400
     with TUNNELS_LOCK:
-        entry = TUNNELS.get(machine_id)
+        entry = TUNNELS.get(vm_id)
         if not entry:
             return jsonify({"ok": True, "message": "No active tunnel for this VM."})
         entry["active"] = False
@@ -1013,17 +981,17 @@ def api_prized_tunnel_stop():
         if entry.get("stop_event"):
             entry["stop_event"].set()
         snapshot = {k: v for k, v in entry.items() if k != "stop_event"}
-    add_log("INFO", "tunnel", f"Stopped tunnel for {machine_id}")
+    add_log("INFO", "tunnel", f"Stopped tunnel for {vm_id}")
     return jsonify({"ok": True, "tunnel": snapshot})
 
 
 @app.get("/api/prized/tunnel/status")
 def api_prized_tunnel_status():
-    machine_id = (request.args.get("machine_id") or "").strip()
-    if not machine_id:
-        return jsonify({"ok": False, "error": "machine_id query parameter is required"}), 400
+    vm_id = (request.args.get("vm_id") or "").strip()
+    if not vm_id:
+        return jsonify({"ok": False, "error": "vm_id query parameter is required"}), 400
     with TUNNELS_LOCK:
-        entry = TUNNELS.get(machine_id)
+        entry = TUNNELS.get(vm_id)
         if not entry:
             return jsonify({"ok": True, "tunnel": None, "message": "No tunnel configured yet."})
         snapshot = {k: v for k, v in entry.items() if k != "stop_event"}
@@ -1033,69 +1001,42 @@ def api_prized_tunnel_status():
 @app.post("/api/vm/exec")
 def vm_exec():
     payload = request.get_json(silent=True) or {}
-    provider = (payload.get("provider") or "instabox").strip().lower()
-    machine_id = (payload.get("machine_id") or "").strip()
+    vm_id = (payload.get("vm_id") or "").strip()
     command = (payload.get("command") or "").strip()
-    if not machine_id or not command:
-        return jsonify({"ok": False, "error": "machine_id and command are required"}), 400
+    if not vm_id or not command:
+        return jsonify({"ok": False, "error": "vm_id and command are required"}), 400
     try:
-        if provider == "instabox":
-            raw = http_json(
-                "POST",
-                f"{INSTABOX_API_URL}/v1/machines/{machine_id}/exec",
-                INSTABOX_API_KEY,
-                {"X-API-Key": INSTABOX_API_KEY, "Idempotency-Key": str(uuid.uuid4())},
-                body={"command": ["sh", "-lc", command], "cmd": command},
-            )
-        elif provider == "zode":
-            raw = provider_request(ZODE_API_URL, ZODE_API_KEY, "Zode", "POST", [f"/v1/sandboxes/{machine_id}/exec", f"/v1/boxes/{machine_id}/exec"], body={"command": command, "cmd": command})
-        elif provider == "prized":
-            raw = provider_request(PRIZED_API_URL, PRIZED_API_KEY, "Prized Dev", "POST", [f"/v1/vms/{machine_id}/exec", f"/v1/machines/{machine_id}/exec"], body={"command": command, "cmd": command})
-        else:
-            return jsonify({"ok": False, "error": f"Unknown provider '{provider}'"}), 400
+        raw = prized_request(
+            "POST",
+            [f"/v1/vms/{vm_id}/exec", f"/v1/machines/{vm_id}/exec"],
+            body={"command": command, "cmd": command},
+        )
         stdout, stderr = parse_exec_output(raw)
         return jsonify({"ok": True, "stdout": stdout, "stderr": stderr, "raw": raw})
     except Exception as exc:
-        add_log("ERROR", "exec", f"{provider}/{machine_id} `{command}` failed: {exc}", traceback.format_exc())
+        add_log("ERROR", "exec", f"{vm_id} `{command}` failed: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.post("/api/vm/<action>")
 def vm_action(action: str):
     payload = request.get_json(silent=True) or {}
-    provider = (payload.get("provider") or "instabox").strip().lower()
-    machine_id = (payload.get("machine_id") or "").strip()
+    vm_id = (payload.get("vm_id") or "").strip()
     if action not in {"start", "stop", "status"}:
         return jsonify({"ok": False, "error": "Invalid action"}), 400
-    if not machine_id:
-        return jsonify({"ok": False, "error": "machine_id is required"}), 400
+    if not vm_id:
+        return jsonify({"ok": False, "error": "vm_id is required"}), 400
     try:
-        if provider == "instabox":
-            idem = {"X-API-Key": INSTABOX_API_KEY, "Idempotency-Key": str(uuid.uuid4())}
-            if action == "start":
-                result = http_json("POST", f"{INSTABOX_API_URL}/v1/machines/{machine_id}/start", INSTABOX_API_KEY, idem)
-            elif action == "stop":
-                result = http_json("POST", f"{INSTABOX_API_URL}/v1/machines/{machine_id}/stop", INSTABOX_API_KEY, idem)
-            else:
-                result = http_json("GET", f"{INSTABOX_API_URL}/v1/machines/{machine_id}", INSTABOX_API_KEY, {"X-API-Key": INSTABOX_API_KEY})
-        elif provider == "zode":
-            suffix = {"start": "start", "stop": "stop", "status": ""}[action]
-            method = "GET" if action == "status" else "POST"
-            paths = [f"/v1/sandboxes/{machine_id}/{suffix}".rstrip("/"), f"/v1/boxes/{machine_id}/{suffix}".rstrip("/")]
-            result = provider_request(ZODE_API_URL, ZODE_API_KEY, "Zode", method, paths)
-        elif provider == "prized":
-            suffix = {"start": "start", "stop": "stop", "status": ""}[action]
-            method = "GET" if action == "status" else "POST"
-            paths = [f"/v1/vms/{machine_id}/{suffix}".rstrip("/"), f"/v1/machines/{machine_id}/{suffix}".rstrip("/")]
-            result = provider_request(PRIZED_API_URL, PRIZED_API_KEY, "Prized Dev", method, paths)
+        if action == "status":
+            result = prized_request("GET", [f"/v1/vms/{vm_id}", f"/v1/machines/{vm_id}"])
         else:
-            return jsonify({"ok": False, "error": f"Unknown provider '{provider}'"}), 400
-        return jsonify({"ok": True, "provider": provider, "action": action, "machine_id": machine_id, "result": result})
+            result = prized_request("POST", [f"/v1/vms/{vm_id}/{action}", f"/v1/machines/{vm_id}/{action}"])
+        return jsonify({"ok": True, "action": action, "vm_id": vm_id, "result": result})
     except Exception as exc:
-        add_log("ERROR", "action", f"{provider}/{machine_id} {action} failed: {exc}", traceback.format_exc())
-        return jsonify({"ok": False, "provider": provider, "action": action, "machine_id": machine_id, "error": str(exc)}), 500
+        add_log("ERROR", "action", f"{vm_id} {action} failed: {exc}", traceback.format_exc())
+        return jsonify({"ok": False, "action": action, "vm_id": vm_id, "error": str(exc)}), 500
 
 
 if __name__ == "__main__":
-    add_log("INFO", "startup", f"Starting Unified VM Manager (timeout={HTTP_TIMEOUT_SEC}s, log_file={LOG_FILE_PATH})")
+    add_log("INFO", "startup", f"Starting Prized Dev VM Manager (timeout={HTTP_TIMEOUT_SEC}s, log_file={LOG_FILE_PATH})")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), threaded=True)
