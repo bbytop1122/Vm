@@ -1,33 +1,18 @@
 #!/usr/bin/env python3
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
-from collections import deque
-import traceback
 
-DEBUG_LOGS = deque(maxlen=250)
-DEBUG_LOGS_LOCK = threading.Lock()
-
-
-def add_log(level: str, source: str, message: str, detail: str = "") -> None:
-    entry = {
-        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "level": level.upper(),
-        "source": source,
-        "message": message,
-        "detail": detail,
-    }
-    with DEBUG_LOGS_LOCK:
-        DEBUG_LOGS.appendleft(entry)
-    print(f"[{entry['time']}] [{entry['level']}] {source}: {message}", flush=True)
 # --- API Credentials & Endpoints (override via env vars recommended) ---
 INSTABOX_API_URL = os.environ.get("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
 INSTABOX_API_KEY = os.environ.get(
@@ -49,6 +34,32 @@ PRIZED_API_KEY = os.environ.get(
 
 HTTP_TIMEOUT_SEC = float(os.environ.get("HTTP_TIMEOUT_SEC", "6"))
 KEEPALIVE_INTERVAL_SEC = int(os.environ.get("TUNNEL_KEEPALIVE_SEC", "20"))
+LOG_FILE_PATH = os.environ.get("DEBUG_LOG_FILE", "app_debug.log")
+
+# --- In-Memory Ring Buffer + File Debugger ---
+DEBUG_LOGS = deque(maxlen=500)
+DEBUG_LOGS_LOCK = threading.Lock()
+
+
+def add_log(level: str, source: str, message: str, detail: str = "") -> None:
+    entry = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "level": level.upper(),
+        "source": source,
+        "message": message,
+        "detail": detail,
+    }
+    with DEBUG_LOGS_LOCK:
+        DEBUG_LOGS.appendleft(entry)
+        try:
+            with open(LOG_FILE_PATH, "a", encoding="utf-8") as fh:
+                fh.write(f"[{entry['time']}] [{entry['level']}] {source}: {message}\n")
+                if detail:
+                    fh.write(detail.rstrip() + "\n---\n")
+        except OSError:
+            pass
+    print(f"[{entry['time']}] [{entry['level']}] {source}: {message}", flush=True)
+
 
 # --- Keep-Alive Tunnel Registry ---
 TUNNELS_LOCK = threading.Lock()
@@ -89,6 +100,7 @@ HTML_TEMPLATE = """
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 1.35rem; }
     h2 { margin: 0; font-size: 1.05rem; }
+    .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .badge {
       display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
       text-transform: uppercase; background: #334155; color: var(--muted);
@@ -105,11 +117,11 @@ HTML_TEMPLATE = """
     }
     input { flex: 1; min-width: 200px; }
     input.port-input { flex: 0 0 130px; min-width: 110px; }
-    button {
+    button, a.btn-link {
       padding: 8px 13px; border: none; border-radius: 8px; font-weight: 600;
-      font-size: 0.84rem; cursor: pointer; transition: opacity 0.15s;
+      font-size: 0.84rem; cursor: pointer; transition: opacity 0.15s; text-decoration: none; display: inline-flex; align-items: center;
     }
-    button:hover { opacity: 0.9; }
+    button:hover, a.btn-link:hover { opacity: 0.9; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-start { background: var(--green); color: #052e16; }
     .btn-stop { background: var(--red); color: #fff; }
@@ -161,7 +173,10 @@ HTML_TEMPLATE = """
           <h1>Unified VM Manager</h1>
           <div class="meta">Connected providers: <strong>InstaBox</strong>, <strong>Zode Dev</strong> &amp; <strong>Prized Dev</strong></div>
         </div>
-        <button id="refreshBtn" class="btn-status" onclick="loadAllVms()">Refresh All VMs</button>
+        <div class="nav-actions">
+          <a class="btn-link btn-ghost" href="/logs">Debugger (/logs)</a>
+          <button id="refreshBtn" class="btn-status" onclick="loadAllVms()">Refresh All VMs</button>
+        </div>
       </div>
 
       <div class="table-wrap">
@@ -281,7 +296,7 @@ HTML_TEMPLATE = """
     function renderVmRows(machines) {
       const tbody = document.getElementById('vmTableBody');
       if (!Array.isArray(machines) || machines.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="meta">No VMs or sandboxes found across InstaBox, Zode, or Prized Dev.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="meta">No VMs or sandboxes found across InstaBox, Zode, or Prized Dev. Use Direct Instance Control or open <a href="/logs" style="color:#60a5fa;">/logs</a>.</td></tr>';
         return;
       }
 
@@ -348,7 +363,7 @@ HTML_TEMPLATE = """
             'Latency: ' + Object.entries(data.durations_ms).map(([k, v]) => `${k}=${v}ms`).join(', ')
           );
         }
-        warnBox.textContent = notices.join(' | ');
+        warnBox.innerHTML = notices.map(n => `<div>${escapeHtml(n)}</div>`).join('');
       } catch (err) {
         const msg = err.name === 'AbortError' ? 'Request timed out after 12s' : err.message;
         tbody.innerHTML = `<tr><td colspan="6" style="color:#ef4444;">Failed to load VMs: ${escapeHtml(msg)}</td></tr>`;
@@ -570,6 +585,71 @@ HTML_TEMPLATE = """
 </html>
 """
 
+LOGS_HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Debug Logs — Unified VM Manager</title>
+  <style>
+    * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    body { margin: 0; background: #020617; color: #e2e8f0; padding: 20px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    h1 { margin: 0; font-size: 1.15rem; }
+    a, button {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 6px; padding: 7px 12px; text-decoration: none; cursor: pointer; font-size: 0.85rem;
+    }
+    .entry { border: 1px solid #1e293b; border-left: 4px solid #3b82f6; background: #0f172a; border-radius: 6px; padding: 12px; margin-bottom: 10px; }
+    .entry.ERROR, .entry.CRITICAL { border-left-color: #ef4444; }
+    .meta { font-size: 0.8rem; color: #94a3b8; margin-bottom: 6px; }
+    .msg { font-weight: 600; margin-bottom: 6px; word-break: break-word; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; color: #cbd5e1; max-height: 280px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <h1>/logs &mdash; Full Debugger &amp; Tracebacks</h1>
+    <div>
+      <a href="/">Back to Dashboard</a>
+      <a href="/api/logs/download">Download .log</a>
+      <button onclick="loadLogs()">Refresh</button>
+      <button onclick="clearLogs()">Clear</button>
+    </div>
+  </div>
+  <div id="list">Loading logs...</div>
+  <script>
+    function esc(v) {
+      return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+    async function loadLogs() {
+      const res = await fetch('/api/logs');
+      const data = await res.json();
+      const box = document.getElementById('list');
+      if (!data.logs.length) {
+        box.innerHTML = '<div class="meta">No logs yet. Trigger /api/vms or an action on the dashboard.</div>';
+        return;
+      }
+      box.innerHTML = data.logs.map(l => `
+        <div class="entry ${esc(l.level)}">
+          <div class="meta">${esc(l.time)} &middot; ${esc(l.level)} &middot; ${esc(l.source)}</div>
+          <div class="msg">${esc(l.message)}</div>
+          ${l.detail ? `<pre>${esc(l.detail)}</pre>` : ''}
+        </div>
+      `).join('');
+    }
+    async function clearLogs() {
+      await fetch('/api/logs/clear', { method: 'POST' });
+      loadLogs();
+    }
+    loadLogs();
+    setInterval(loadLogs, 3000);
+  </script>
+</body>
+</html>
+"""
+
 
 def http_json(method: str, url: str, api_key: str, extra_headers: dict | None = None, body: dict | None = None):
     headers = {
@@ -582,17 +662,22 @@ def http_json(method: str, url: str, api_key: str, extra_headers: dict | None = 
 
     data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
             raw = resp.read().decode("utf-8").strip()
+            ms = int((time.monotonic() - t0) * 1000)
+            add_log("INFO", "http", f"{method} {url} -> {resp.status} ({ms}ms)", raw[:800])
             return json.loads(raw) if raw else {"message": "Success"}
     except urllib.error.HTTPError as exc:
+        ms = int((time.monotonic() - t0) * 1000)
         detail = exc.read().decode("utf-8", errors="replace").strip()
+        add_log("ERROR", "http", f"{method} {url} -> HTTP {exc.code} ({ms}ms)", f"{detail[:1000]}\n\n{traceback.format_exc()}")
         raise RuntimeError(f"HTTP {exc.code}: {detail[:180]}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Connection failed: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise RuntimeError("Request timed out") from exc
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        add_log("ERROR", "http", f"{method} {url} FAILED ({ms}ms): {exc}", traceback.format_exc())
+        raise RuntimeError(f"Connection failed: {exc}") from exc
 
 
 def extract_items(payload) -> list[dict]:
@@ -735,6 +820,7 @@ def tunnel_keepalive_worker(machine_id: str, port: int, stop_event: threading.Ev
                     if url:
                         TUNNELS[machine_id]["url"] = url
         except Exception as exc:
+            add_log("ERROR", "tunnel", f"Keep-alive failed for {machine_id}:{port}: {exc}", traceback.format_exc())
             with TUNNELS_LOCK:
                 if machine_id in TUNNELS:
                     TUNNELS[machine_id]["status"] = "reconnecting"
@@ -770,6 +856,7 @@ def start_prized_tunnel(machine_id: str, port: int, is_retunnel: bool = False) -
         TUNNELS[machine_id] = entry
 
     threading.Thread(target=tunnel_keepalive_worker, args=(machine_id, port, stop_event), daemon=True).start()
+    add_log("INFO", "tunnel", f"{'Re-tunneled' if is_retunnel else 'Started'} {machine_id}:{port}")
     return {k: v for k, v in entry.items() if k != "stop_event"}
 
 
@@ -786,6 +873,15 @@ def parse_exec_output(raw) -> tuple[str, str]:
     return json.dumps(raw, indent=2), ""
 
 
+@app.errorhandler(Exception)
+def handle_unhandled_exception(exc: Exception):
+    tb = traceback.format_exc()
+    add_log("CRITICAL", "flask", f"Unhandled error on {request.method} {request.path}: {exc}", tb)
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": str(exc), "trace_at": "/logs"}), 500
+    return f"<pre>{tb}</pre>", 500
+
+
 @app.get("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
@@ -794,6 +890,48 @@ def index():
 @app.get("/favicon.ico")
 def favicon():
     return "", 204
+
+
+@app.get("/logs")
+def logs_page():
+    return render_template_string(LOGS_HTML_TEMPLATE)
+
+
+@app.get("/api/logs")
+def api_logs():
+    with DEBUG_LOGS_LOCK:
+        items = list(DEBUG_LOGS)
+    return jsonify({"ok": True, "count": len(items), "logs": items})
+
+
+@app.get("/api/logs/download")
+def api_logs_download():
+    if os.path.exists(LOG_FILE_PATH):
+        with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    else:
+        with DEBUG_LOGS_LOCK:
+            content = "\n".join(
+                f"[{l['time']}] [{l['level']}] {l['source']}: {l['message']}\n{l['detail']}"
+                for l in reversed(DEBUG_LOGS)
+            )
+    return Response(
+        content,
+        mimetype="text/plain; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=app_debug.log"},
+    )
+
+
+@app.post("/api/logs/clear")
+def api_logs_clear():
+    with DEBUG_LOGS_LOCK:
+        DEBUG_LOGS.clear()
+    try:
+        open(LOG_FILE_PATH, "w", encoding="utf-8").close()
+    except OSError:
+        pass
+    add_log("INFO", "logs", "Logs cleared by user")
+    return jsonify({"ok": True})
 
 
 @app.get("/api/vms")
@@ -820,6 +958,7 @@ def list_all_vms():
             try:
                 machines.extend(fut.result(timeout=1))
             except Exception as exc:
+                add_log("ERROR", "vms", f"Provider {name} failed: {exc}", traceback.format_exc())
                 errors.append(f"{name}: {exc}")
 
     return jsonify({"ok": True, "machines": machines, "errors": errors, "durations_ms": durations_ms})
@@ -838,6 +977,7 @@ def api_prized_tunnel_start():
     try:
         return jsonify({"ok": True, "tunnel": start_prized_tunnel(machine_id, port, is_retunnel=False)})
     except Exception as exc:
+        add_log("ERROR", "tunnel", f"Start failed for {machine_id}:{port}: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -854,6 +994,7 @@ def api_prized_tunnel_retunnel():
     try:
         return jsonify({"ok": True, "action": "retunnel", "tunnel": start_prized_tunnel(machine_id, port, is_retunnel=True)})
     except Exception as exc:
+        add_log("ERROR", "tunnel", f"Re-tunnel failed for {machine_id}:{port}: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -872,6 +1013,7 @@ def api_prized_tunnel_stop():
         if entry.get("stop_event"):
             entry["stop_event"].set()
         snapshot = {k: v for k, v in entry.items() if k != "stop_event"}
+    add_log("INFO", "tunnel", f"Stopped tunnel for {machine_id}")
     return jsonify({"ok": True, "tunnel": snapshot})
 
 
@@ -914,6 +1056,7 @@ def vm_exec():
         stdout, stderr = parse_exec_output(raw)
         return jsonify({"ok": True, "stdout": stdout, "stderr": stderr, "raw": raw})
     except Exception as exc:
+        add_log("ERROR", "exec", f"{provider}/{machine_id} `{command}` failed: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -949,8 +1092,10 @@ def vm_action(action: str):
             return jsonify({"ok": False, "error": f"Unknown provider '{provider}'"}), 400
         return jsonify({"ok": True, "provider": provider, "action": action, "machine_id": machine_id, "result": result})
     except Exception as exc:
+        add_log("ERROR", "action", f"{provider}/{machine_id} {action} failed: {exc}", traceback.format_exc())
         return jsonify({"ok": False, "provider": provider, "action": action, "machine_id": machine_id, "error": str(exc)}), 500
 
 
 if __name__ == "__main__":
+    add_log("INFO", "startup", f"Starting Unified VM Manager (timeout={HTTP_TIMEOUT_SEC}s, log_file={LOG_FILE_PATH})")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), threaded=True)
