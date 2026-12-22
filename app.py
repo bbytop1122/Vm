@@ -605,7 +605,7 @@ HTML_TEMPLATE = """
         });
         const data = await res.json();
         box.textContent = data.ok
-          ? `Shared link ready:\n${data.share.url}\n\n${JSON.stringify(data.share, null, 2)}`
+          ? `Shared link ready:\\n${data.share.url}\\n\\n${JSON.stringify(data.share, null, 2)}`
           : `Failed: ${data.error}`;
       } catch (err) {
         box.textContent = 'Request error: ' + err.message;
@@ -622,7 +622,7 @@ HTML_TEMPLATE = """
         if (!data.ok) { box.textContent = `Failed: ${data.error}`; return; }
         const shares = data.shares || [];
         box.textContent = shares.length
-          ? shares.map(s => `port ${s.port} → ${s.url} (${s.access})\n  share id: ${s.id}`).join('\n')
+          ? shares.map(s => `port ${s.port} → ${s.url} (${s.access})\\n  share id: ${s.id}`).join('\\n')
           : 'No shared links for this box.';
       } catch (err) {
         box.textContent = 'Status check failed: ' + err.message;
