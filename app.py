@@ -15,19 +15,19 @@ from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
-# --- Prized Dev Configuration (override via env vars recommended) ---
+# --- Prized Dev Configuration ---
 PRIZED_API_URL = os.environ.get("PRIZED_API_URL", "https://api.prized.dev/api/v1").rstrip("/")
 PRIZED_API_KEY = os.environ.get(
     "PRIZED_API_KEY",
     "dcp_eebe97a7e6921ff2939d40db5953f0c9995699c8e6063e56",
 )
-PRIZED_EDGE_URL = os.environ.get("PRIZED_EDGE_URL", "").rstrip("/")
+PRIZED_EDGE_URL = os.environ.get("PRIZED_EDGE_URL", "https://term.prized.dev").rstrip("/")
 
 # --- Cloudflare Quick Tunnel Configuration ---
 CLOUDFLARED_BIN = os.environ.get("CLOUDFLARED_BIN") or shutil.which("cloudflared") or "cloudflared"
 CF_TUNNEL_HOST = os.environ.get("CF_TUNNEL_HOST", "127.0.0.1").strip()
 
-HTTP_TIMEOUT_SEC = float(os.environ.get("HTTP_TIMEOUT_SEC", "6"))
+HTTP_TIMEOUT_SEC = float(os.environ.get("HTTP_TIMEOUT_SEC", "8"))
 KEEPALIVE_INTERVAL_SEC = int(os.environ.get("TUNNEL_KEEPALIVE_SEC", "5"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE_PATH = os.environ.get("DEBUG_LOG_FILE", os.path.join(BASE_DIR, "app_debug.log"))
@@ -266,13 +266,8 @@ def start_cf_tunnel(box_id: str, port: int, is_retunnel: bool = False) -> dict:
     with TUNNELS_LOCK:
         TUNNELS[box_id] = entry
 
-    threading.Thread(
-        target=_supervisor_loop,
-        args=(box_id, port, stop_event),
-        daemon=True,
-    ).start()
+    threading.Thread(target=_supervisor_loop, args=(box_id, port, stop_event), daemon=True).start()
 
-    # Wait briefly for trycloudflare.com URL to appear
     for _ in range(18):
         time.sleep(0.25)
         snap = _snapshot_tunnel(box_id)
@@ -373,7 +368,7 @@ HTML_TEMPLATE = """
             <span class="badge prized">Prized Dev</span>
             API: <span class="mono">{{ api_url }}</span> &middot;
             Edge: <span id="edgeLabel" class="mono">{{ edge_url or 'pending /me' }}</span> &middot;
-            Quick Tunnel: <span class="mono">{{ cf_bin }}</span>
+            Runway: <span id="runwayLabel" class="mono">—</span>
           </div>
         </div>
         <div class="nav-actions">
@@ -385,7 +380,7 @@ HTML_TEMPLATE = """
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Name</th><th>Box ID</th><th>Status</th><th>Details</th><th>Actions</th></tr>
+            <tr><th>Hostname</th><th>Box ID</th><th>State</th><th>Details</th><th>Actions</th></tr>
           </thead>
           <tbody id="vmTableBody">
             <tr><td colspan="5" class="meta">Loading Prized Dev boxes from /api/v1/me...</td></tr>
@@ -524,11 +519,8 @@ HTML_TEMPLATE = """
 
     async function copyTunnelUrl() {
       if (!activeTunnel.url) return;
-      try {
-        await navigator.clipboard.writeText(activeTunnel.url);
-      } catch {
-        prompt('Copy Quick Tunnel URL:', activeTunnel.url);
-      }
+      try { await navigator.clipboard.writeText(activeTunnel.url); }
+      catch { prompt('Copy Quick Tunnel URL:', activeTunnel.url); }
     }
 
     async function loadBoxes() {
@@ -548,6 +540,9 @@ HTML_TEMPLATE = """
         const text = await res.text();
         const data = text ? JSON.parse(text) : {};
         if (data.edge_url) document.getElementById('edgeLabel').textContent = data.edge_url;
+        if (data.billing && typeof data.billing.runwayHours === 'number') {
+          document.getElementById('runwayLabel').textContent = `${data.billing.runwayHours.toFixed(1)}h`;
+        }
         renderBoxRows(data.vms || []);
         const notices = [];
         if (Array.isArray(data.errors) && data.errors.length > 0) notices.push(...data.errors);
@@ -795,32 +790,36 @@ def extract_items(payload) -> list[dict]:
 
 
 def format_box_details(box: dict) -> str:
+    vitals = box.get("vitals") if isinstance(box.get("vitals"), dict) else {}
     parts = [
         box.get("region"),
-        box.get("observedState") or box.get("state"),
-        box.get("ip") or box.get("hostname"),
-        f"{box['cpus']} vCPU" if box.get("cpus") else "",
-        f"{box['memoryMb']}MB" if box.get("memoryMb") else "",
+        box.get("instanceType"),
+        box.get("boxIp"),
+        f"{box['diskGb']}GB" if box.get("diskGb") else "",
+        f"CPU {vitals['cpu_pct']}%" if vitals.get("cpu_pct") is not None else "",
+        f"MEM {vitals['mem_pct']}%" if vitals.get("mem_pct") is not None else "",
+        f"user={box['loginUser']}" if box.get("loginUser") else "",
     ]
     return " · ".join(str(p) for p in parts if p) or "—"
 
 
-def fetch_me_and_boxes() -> tuple[list[dict], str]:
+def fetch_me_and_boxes() -> tuple[list[dict], str, dict | None]:
     me = api_call("GET", "/me")
     edge_url = ""
+    billing = me.get("billing") if isinstance(me, dict) and isinstance(me.get("billing"), dict) else None
     if isinstance(me, dict) and isinstance(me.get("edge"), dict) and me["edge"].get("url"):
         edge_url = str(me["edge"]["url"]).rstrip("/")
         set_cached_edge_url(edge_url)
     boxes = [
         {
-            "id": b.get("id") or b.get("boxId") or b.get("name") or "",
-            "name": b.get("name") or b.get("id") or "Unnamed",
-            "status": b.get("observedState") or b.get("status") or b.get("state") or "unknown",
+            "id": b.get("id") or b.get("boxId") or "",
+            "name": b.get("hostname") or b.get("name") or b.get("id") or "Unnamed",
+            "status": b.get("observedState") or b.get("desiredState") or b.get("status") or "unknown",
             "details": format_box_details(b),
         }
         for b in extract_items(me)
     ]
-    return boxes, edge_url or get_edge_url()
+    return boxes, edge_url or get_edge_url(), billing
 
 
 @app.before_request
@@ -840,7 +839,7 @@ def handle_unhandled_exception(exc: Exception):
 
 @app.get("/")
 def index():
-    return render_template_string(HTML_TEMPLATE, api_url=PRIZED_API_URL, edge_url=get_edge_url(), cf_bin=CLOUDFLARED_BIN)
+    return render_template_string(HTML_TEMPLATE, api_url=PRIZED_API_URL, edge_url=get_edge_url())
 
 
 @app.get("/favicon.ico")
@@ -862,11 +861,10 @@ def api_logs():
 
 @app.get("/api/logs/download")
 def api_logs_download():
+    content = ""
     if os.path.exists(LOG_FILE_PATH):
         with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as fh:
             content = fh.read()
-    else:
-        content = ""
     return Response(content, mimetype="text/plain; charset=utf-8", headers={"Content-Disposition": "attachment; filename=app_debug.log"})
 
 
@@ -885,9 +883,9 @@ def api_logs_clear():
 @app.get("/api/vms")
 def list_boxes():
     t0 = time.monotonic()
-    errors, boxes, edge_url = [], [], get_edge_url()
+    errors, boxes, edge_url, billing = [], [], get_edge_url(), None
     try:
-        boxes, edge_url = fetch_me_and_boxes()
+        boxes, edge_url, billing = fetch_me_and_boxes()
     except Exception as exc:
         add_log("ERROR", "vms", f"GET /me failed: {exc}", traceback.format_exc())
         errors.append(f"Prized /me: {exc}")
@@ -896,7 +894,14 @@ def list_boxes():
     for bm in load_bookmarks():
         if bm.get("id") and bm["id"] not in seen:
             boxes.append(bm)
-    return jsonify({"ok": True, "vms": boxes, "edge_url": edge_url, "errors": errors, "duration_ms": int((time.monotonic() - t0) * 1000)})
+    return jsonify({
+        "ok": True,
+        "vms": boxes,
+        "edge_url": edge_url,
+        "billing": billing,
+        "errors": errors,
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    })
 
 
 @app.post("/api/vms/bookmark")
@@ -999,5 +1004,5 @@ def api_tunnel_status():
 
 
 if __name__ == "__main__":
-    add_log("INFO", "startup", f"Starting Prized Dev Box Manager (cf_bin={CLOUDFLARED_BIN}, api={PRIZED_API_URL})")
+    add_log("INFO", "startup", f"Starting Prized Dev Box Manager (api={PRIZED_API_URL}, edge={PRIZED_EDGE_URL})")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), threaded=True)
