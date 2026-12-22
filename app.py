@@ -23,7 +23,7 @@ from flask import Flask, Response, jsonify, render_template_string, request
 app = Flask(__name__)
 
 # --- Prized Dev configuration (https://prized.dev/docs/api) ---
-PRIZED_API_KEY = os.environ.get("PRIZED_API_KEY", "").strip()
+PRIZED_API_KEY = os.environ.get("PRIZED_API_KEY", "dcp_eebe97a7e6921ff2939d40db5953f0c9995699c8e6063e56").strip()
 PRIZED_API_BASE = os.environ.get("PRIZED_API_BASE", "https://api.prized.dev/api/v1").rstrip("/")
 PRIZED_EDGE_FALLBACK = os.environ.get("PRIZED_EDGE", "https://term.prized.dev").rstrip("/")
 
