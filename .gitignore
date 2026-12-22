@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+app_debug.log
+prized_vms.json
+.env
