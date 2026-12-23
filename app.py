@@ -101,9 +101,14 @@ def save_bookmark(vm_id: str, name: str = "") -> list[dict]:
         return items
 
 
-# --- Port-share registry ---
-SHARES_LOCK = threading.Lock()
-SHARES: dict[str, dict] = {}
+# --- Cloudflare quick-tunnel helpers ---
+# Tunnels run as detached cloudflared processes on the box itself; the pid/log
+# files under ~/.cloudflared-logs on the box are the source of truth so state
+# survives app restarts (and restarts of this Flask app on Railway).
+TUNNEL_DIR_EXPR = '"$HOME/.cloudflared-logs"'
+CLOUDFLARED_BIN = os.environ.get("CLOUDFLARED_BIN", "cloudflared").strip() or "cloudflared"
+TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+TUNNEL_WAIT_SEC = int(os.environ.get("TUNNEL_WAIT_SEC", "30"))
 
 # --- Edge URL cache ---
 EDGE_LOCK = threading.Lock()
@@ -378,20 +383,20 @@ HTML_TEMPLATE = """
     <div id="tunnelCard" class="card">
       <div class="header">
         <div>
-          <h2>Port Share &mdash; <span id="tunnelTargetLabel" class="mono">none</span></h2>
-          <div class="meta">Expose a port on the box through a Prized shared link</div>
+          <h2>Cloudflare Tunnel &mdash; <span id="tunnelTargetLabel" class="mono">none</span></h2>
+          <div class="meta">Expose a port on the box through a Cloudflare quick tunnel (<span class="mono">*.trycloudflare.com</span>)</div>
         </div>
         <button class="btn-ghost" onclick="closeTunnelCard()">Hide</button>
       </div>
 
       <div class="row-input">
         <input id="tunnelPortInput" class="port-input" type="number" min="1" max="65535" value="8080" placeholder="Port" />
-        <button class="btn-tunnel" onclick="createShare()">Create Share</button>
-        <button class="btn-ghost" onclick="refreshShares()">Refresh Shares</button>
-        <button class="btn-stop" onclick="revokeAllShares()">Revoke All</button>
+        <button class="btn-tunnel" onclick="createShare()">Start Tunnel</button>
+        <button class="btn-ghost" onclick="refreshShares()">Refresh</button>
+        <button class="btn-stop" onclick="revokeAllShares()">Stop All</button>
       </div>
 
-      <pre id="tunnelStatusBox">Select a box and a port to create a shared link.</pre>
+      <pre id="tunnelStatusBox">Select a box and a port to start a Cloudflare tunnel.</pre>
     </div>
 
     <div id="terminalCard" class="card">
@@ -427,7 +432,7 @@ HTML_TEMPLATE = """
         <button class="btn-stop" onclick="sendAction('stop')">Stop</button>
         <button class="btn-status" onclick="sendAction('status')">Inspect</button>
         <button class="btn-term" onclick="openTerminalFromBar()">&gt;_ Terminal</button>
-        <button class="btn-tunnel" onclick="openTunnelFromBar()">Share Port</button>
+        <button class="btn-tunnel" onclick="openTunnelFromBar()">Tunnel</button>
       </div>
       <pre id="output">Ready.</pre>
     </div>
@@ -477,7 +482,7 @@ HTML_TEMPLATE = """
                 <button class="btn-stop" onclick="sendAction('stop','${id}')">Stop</button>
                 <button class="btn-status" onclick="sendAction('status','${id}')">Inspect</button>
                 <button class="btn-term" onclick="openTerminal('${id}','${name}')">&gt;_ Terminal</button>
-                <button class="btn-tunnel" onclick="openTunnel('${id}','${name}')">Share Port</button>
+                <button class="btn-tunnel" onclick="openTunnel('${id}','${name}')">Tunnel</button>
               </div>
             </td>
           </tr>`;
@@ -572,7 +577,7 @@ HTML_TEMPLATE = """
       }
     }
 
-    /* --- Port shares --- */
+    /* --- Cloudflare tunnels --- */
     function openTunnelFromBar() {
       const id = document.getElementById('vmId').value.trim();
       if (!id) { document.getElementById('output').textContent = 'Error: enter a box id first.'; return; }
@@ -596,16 +601,16 @@ HTML_TEMPLATE = """
       const port = parseInt(document.getElementById('tunnelPortInput').value, 10);
       const box = document.getElementById('tunnelStatusBox');
       if (!port || port < 1 || port > 65535) { box.textContent = 'Error: port must be 1-65535.'; return; }
-      box.textContent = `Creating shared link for ${activeShare.id} on port ${port}…`;
+      box.textContent = `Starting Cloudflare tunnel for ${activeShare.id} on port ${port}…\n(first start can take 10-20s while cloudflared registers)`;
       try {
-        const res = await fetch('/api/port-shares', {
+        const res = await fetch('/api/tunnels', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ vm_id: activeShare.id, port })
         });
         const data = await res.json();
         box.textContent = data.ok
-          ? `Shared link ready:\\n${data.share.url}\\n\\n${JSON.stringify(data.share, null, 2)}`
+          ? `Tunnel ready:\\n${data.tunnel.url}\\n\\nport ${data.tunnel.port} on ${data.vm_id}`
           : `Failed: ${data.error}`;
       } catch (err) {
         box.textContent = 'Request error: ' + err.message;
@@ -617,13 +622,13 @@ HTML_TEMPLATE = """
       if (!activeShare.id) return;
       const box = document.getElementById('tunnelStatusBox');
       try {
-        const res = await fetch(`/api/port-shares?vm_id=${encodeURIComponent(activeShare.id)}`);
+        const res = await fetch(`/api/tunnels?vm_id=${encodeURIComponent(activeShare.id)}`);
         const data = await res.json();
         if (!data.ok) { box.textContent = `Failed: ${data.error}`; return; }
-        const shares = data.shares || [];
-        box.textContent = shares.length
-          ? shares.map(s => `port ${s.port} → ${s.url} (${s.access})\\n  share id: ${s.id}`).join('\\n')
-          : 'No shared links for this box.';
+        const tunnels = data.tunnels || [];
+        box.textContent = tunnels.length
+          ? tunnels.map(t => `port ${t.port} → ${t.url} (${t.alive ? 'running' : 'stopped'}, pid ${t.pid})`).join('\\n')
+          : 'No Cloudflare tunnels running on this box.';
       } catch (err) {
         box.textContent = 'Status check failed: ' + err.message;
       }
@@ -633,11 +638,11 @@ HTML_TEMPLATE = """
       if (!activeShare.id) return;
       const box = document.getElementById('tunnelStatusBox');
       try {
-        const res = await fetch(`/api/port-shares?vm_id=${encodeURIComponent(activeShare.id)}`, { method: 'DELETE' });
+        const res = await fetch(`/api/tunnels?vm_id=${encodeURIComponent(activeShare.id)}`, { method: 'DELETE' });
         const data = await res.json();
-        box.textContent = data.ok ? `Revoked ${data.revoked} shared link(s).` : `Failed: ${data.error}`;
+        box.textContent = data.ok ? 'Stopped all Cloudflare tunnels on this box.' : `Failed: ${data.error}`;
       } catch (err) {
-        box.textContent = 'Revoke failed: ' + err.message;
+        box.textContent = 'Stop failed: ' + err.message;
       }
       refreshShares();
     }
@@ -998,19 +1003,174 @@ def parse_exec_output(raw) -> tuple[str, str, int | None, bool]:
     return str(stdout), str(stderr), exit_code, timed_out
 
 
-@app.get("/api/port-shares")
-def list_port_shares():
+# --------------------------------------------------------------------------- #
+# Cloudflare quick tunnels
+# --------------------------------------------------------------------------- #
+# Each tunnel is a detached `cloudflared tunnel --url http://127.0.0.1:PORT`
+# process on the box. Per-tunnel state lives in ~/.cloudflared-logs on the box:
+#   t<port>.pid   pid of the cloudflared process
+#   t<port>.log   cloudflared log (the trycloudflare URL is parsed from it)
+#   t<port>.meta  key=value metadata (port, url, pid, started)
+# Keeping state on the box means tunnels keep running independently of this app.
+
+TUNNEL_LIST_SCRIPT = """D=$HOME/.cloudflared-logs
+[ -d "$D" ] || exit 0
+for f in "$D"/t*.meta; do
+  [ -f "$f" ] || continue
+  pid=$(sed -n 's/^pid=//p' "$f")
+  port=$(sed -n 's/^port=//p' "$f")
+  url=$(sed -n 's/^url=//p' "$f")
+  started=$(sed -n 's/^started=//p' "$f")
+  alive=no
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=yes
+  printf 'META\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$port" "$pid" "$alive" "$url" "$started"
+done
+pgrep -af 'cloudflared tunnel --url' 2>/dev/null | sed 's/^/PROC\\t/'
+exit 0
+"""
+
+
+def _box_sh(box_id: str, script: str, timeout: int = 60) -> tuple[str, str, int | None]:
+    """Run a shell snippet on the box through the Prized edge."""
+    raw = edge("POST", box_id, "/exec", {"command": script, "timeoutSeconds": timeout}, timeout=timeout + 30)
+    stdout, stderr, exit_code, _ = parse_exec_output(raw)
+    return stdout, stderr, exit_code
+
+
+def parse_tunnels(stdout: str) -> tuple[list[dict], list[str]]:
+    """Turn the TUNNEL_LIST_SCRIPT output into tunnel records + stray processes."""
+    tunnels: list[dict] = []
+    procs: list[str] = []
+    for line in (stdout or "").splitlines():
+        parts = line.split("\t")
+        if parts[0] == "META" and len(parts) >= 6:
+            port, pid, alive, url, started = parts[1:6]
+            tunnels.append({
+                "port": int(port) if port.isdigit() else None,
+                "pid": int(pid) if pid.isdigit() else None,
+                "alive": alive == "yes",
+                "url": url or None,
+                "started": started or None,
+            })
+        elif parts[0] == "PROC" and len(parts) > 1:
+            procs.append(parts[1])
+    return tunnels, procs
+
+
+def list_tunnels(box_id: str) -> list[dict]:
+    stdout, stderr, code = _box_sh(box_id, TUNNEL_LIST_SCRIPT, timeout=25)
+    if code not in (0, None):
+        add_log("WARN", "tunnel", f"list on {box_id} exited {code}: {stderr[:200]}")
+    tunnels, _ = parse_tunnels(stdout)
+    return tunnels
+
+
+def start_tunnel(box_id: str, port: int) -> dict:
+    """Start a quick tunnel and wait for its trycloudflare URL."""
+    script = f"""D=$HOME/.cloudflared-logs
+mkdir -p "$D"
+rm -f "$D/t{port}.pid" "$D/t{port}.log" "$D/t{port}.meta"
+exec 1>&2
+setsid nohup {CLOUDFLARED_BIN} tunnel --url http://127.0.0.1:{port} --no-autoupdate \\
+  --logfile "$D/t{port}.log" --loglevel info </dev/null >/dev/null 2>&1 &
+echo $! > "$D/t{port}.pid"
+echo "started pid=$(cat "$D/t{port}.pid")"
+"""
+    stdout, stderr, code = _box_sh(box_id, script, timeout=40)
+    if code not in (0, None):
+        raise PrizedAPIError(502, "tunnel_start_failed", (stderr or stdout or "cloudflared did not start").strip()[:400])
+    add_log("INFO", "tunnel", f"cloudflared starting on {box_id} for port {port}")
+
+    url, last_output = None, ""
+    deadline = time.time() + TUNNEL_WAIT_SEC
+    while time.time() < deadline:
+        time.sleep(2)
+        probe = f"""D=$HOME/.cloudflared-logs
+pid=$(cat "$D/t{port}.pid" 2>/dev/null)
+alive=no; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=yes
+url=$(grep -oE 'https://[a-z0-9-]+\\.trycloudflare\\.com' "$D/t{port}.log" 2>/dev/null | head -1)
+echo "ALIVE=$alive"
+echo "URL=$url"
+tail -3 "$D/t{port}.log" 2>/dev/null
+"""
+        stdout, stderr, code = _box_sh(box_id, probe, timeout=25)
+        last_output = (stdout or "") + (stderr or "")
+        alive = "ALIVE=yes" in last_output
+        match = TUNNEL_URL_RE.search(last_output)
+        if match and alive:
+            url = match.group(0)
+            break
+        if not alive and "ALIVE=no" in last_output:
+            break
+
+    if not url:
+        detail = last_output.strip()[-600:] or "no output from cloudflared"
+        add_log("ERROR", "tunnel", f"no URL for port {port} on {box_id}", detail)
+        raise PrizedAPIError(502, "tunnel_no_url", f"cloudflared did not report a URL: {detail}")
+
+    meta_script = f"""D=$HOME/.cloudflared-logs
+printf 'port={port}\\npid=%s\\nurl=%s\\nstarted=%s\\n' \\
+  "$(cat "$D/t{port}.pid" 2>/dev/null)" '{url}' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$D/t{port}.meta"
+cat "$D/t{port}.meta"
+"""
+    _box_sh(box_id, meta_script, timeout=25)
+    add_log("INFO", "tunnel", f"Tunnel up on {box_id}: {url} -> localhost:{port}")
+    return {"port": port, "url": url, "box_id": box_id, "alive": True}
+
+
+def stop_tunnel(box_id: str, port: int | None = None) -> dict:
+    """Kill one tunnel (by port) or every tunnel on the box."""
+    if port:
+        script = f"""D=$HOME/.cloudflared-logs
+pid=$(cat "$D/t{port}.pid" 2>/dev/null)
+if [ -n "$pid" ]; then
+  pkill -P "$pid" 2>/dev/null
+  kill -TERM "$pid" 2>/dev/null
+  sleep 1
+  kill -KILL "$pid" 2>/dev/null
+fi
+# Match the cloudflared process by name only so this shell is never a target.
+for p in $(pgrep -x cloudflared 2>/dev/null); do
+  if tr '\\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q '127.0.0.1:{port}'; then
+    kill -TERM "$p" 2>/dev/null
+  fi
+done
+rm -f "$D/t{port}.pid" "$D/t{port}.log" "$D/t{port}.meta"
+echo "stopped port {port}"
+exit 0
+"""
+    else:
+        script = """D=$HOME/.cloudflared-logs
+for f in "$D"/t*.pid; do
+  [ -f "$f" ] || continue
+  pid=$(cat "$f" 2>/dev/null)
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
+done
+for p in $(pgrep -x cloudflared 2>/dev/null); do
+  kill -TERM "$p" 2>/dev/null
+done
+sleep 1
+rm -f "$D"/t*.pid "$D"/t*.log "$D"/t*.meta
+echo "stopped all tunnels"
+exit 0
+"""
+    stdout, stderr, code = _box_sh(box_id, script, timeout=30)
+    add_log("INFO", "tunnel", f"stop on {box_id} (port={port or 'all'}) exit={code}")
+    return {"box_id": box_id, "port": port, "exit_code": code, "output": (stdout or stderr).strip()[:400]}
+
+
+@app.get("/api/tunnels")
+def api_list_tunnels():
     vm_ref = (request.args.get("vm_id") or "").strip()
     if not vm_ref:
         return jsonify({"ok": False, "error": "vm_id query parameter is required"}), 400
     box_id = resolve_box_id(vm_ref)
-    payload = api("GET", f"/boxes/{box_id}/port-shares")
-    shares = payload.get("shares") if isinstance(payload, dict) else None
-    return jsonify({"ok": True, "vm_id": box_id, "shares": shares or [], "modes": (payload or {}).get("modes")})
+    tunnels = list_tunnels(box_id)
+    return jsonify({"ok": True, "vm_id": box_id, "tunnels": tunnels})
 
 
-@app.post("/api/port-shares")
-def create_port_share():
+@app.post("/api/tunnels")
+def api_start_tunnel():
     payload = request.get_json(silent=True) or {}
     vm_ref = (payload.get("vm_id") or "").strip()
     try:
@@ -1019,43 +1179,24 @@ def create_port_share():
         return jsonify({"ok": False, "error": "A numeric port is required"}), 400
     if not vm_ref or not (1 <= port <= 65535):
         return jsonify({"ok": False, "error": "vm_id and port (1-65535) are required"}), 400
-
     box_id = resolve_box_id(vm_ref)
-    raw = api("POST", f"/boxes/{box_id}/port-shares", {"port": port})
-    share = raw.get("share") if isinstance(raw, dict) else None
-    if not isinstance(share, dict):
-        share = {"port": port, "raw": raw}
-    with SHARES_LOCK:
-        SHARES[str(share.get("id") or f"{box_id}:{port}")] = share
-    add_log("INFO", "share", f"Shared port {port} on {box_id}: {share.get('url')}")
-    return jsonify({"ok": True, "vm_id": box_id, "share": share})
+    tunnel = start_tunnel(box_id, port)
+    return jsonify({"ok": True, "vm_id": box_id, "tunnel": tunnel})
 
 
-@app.delete("/api/port-shares")
-def revoke_port_shares():
+@app.delete("/api/tunnels")
+def api_stop_tunnel():
     vm_ref = (request.args.get("vm_id") or "").strip()
     if not vm_ref:
         return jsonify({"ok": False, "error": "vm_id query parameter is required"}), 400
+    raw_port = (request.args.get("port") or "").strip()
+    port = int(raw_port) if raw_port.isdigit() else None
     box_id = resolve_box_id(vm_ref)
-    payload = api("GET", f"/boxes/{box_id}/port-shares")
-    shares = (payload.get("shares") if isinstance(payload, dict) else None) or []
-    revoked, failures = 0, []
-    for share in shares:
-        share_id = share.get("id")
-        if not share_id:
-            continue
-        try:
-            api("DELETE", f"/port-shares/{share_id}")
-            revoked += 1
-        except Exception as exc:
-            failures.append(f"{share_id}: {exc}")
-    with SHARES_LOCK:
-        for key in [k for k, v in SHARES.items() if v.get("boxId") == box_id]:
-            SHARES.pop(key, None)
-    add_log("INFO", "share", f"Revoked {revoked} share(s) on {box_id}")
-    return jsonify({"ok": not failures, "revoked": revoked, "failures": failures})
+    result = stop_tunnel(box_id, port)
+    return jsonify({"ok": True, **result})
 
 
+# Backwards-compatible aliases for the old tunnel endpoints.
 @app.post("/api/prized/tunnel/start")
 @app.post("/api/prized/tunnel/retunnel")
 def legacy_tunnel_start():
@@ -1067,10 +1208,8 @@ def legacy_tunnel_start():
         return jsonify({"ok": False, "error": "A numeric port is required"}), 400
     if not vm_ref:
         return jsonify({"ok": False, "error": "vm_id is required"}), 400
-    box_id = resolve_box_id(vm_ref)
-    raw = api("POST", f"/boxes/{box_id}/port-shares", {"port": port})
-    share = raw.get("share") if isinstance(raw, dict) else raw
-    return jsonify({"ok": True, "tunnel": share})
+    tunnel = start_tunnel(resolve_box_id(vm_ref), port)
+    return jsonify({"ok": True, "tunnel": tunnel})
 
 
 @app.post("/api/prized/tunnel/stop")
@@ -1079,15 +1218,7 @@ def legacy_tunnel_stop():
     vm_ref = (payload.get("vm_id") or "").strip()
     if not vm_ref:
         return jsonify({"ok": False, "error": "vm_id is required"}), 400
-    box_id = resolve_box_id(vm_ref)
-    payload_list = api("GET", f"/boxes/{box_id}/port-shares")
-    shares = (payload_list.get("shares") if isinstance(payload_list, dict) else None) or []
-    revoked = 0
-    for share in shares:
-        if share.get("id"):
-            api("DELETE", f"/port-shares/{share['id']}")
-            revoked += 1
-    return jsonify({"ok": True, "revoked": revoked})
+    return jsonify({"ok": True, **stop_tunnel(resolve_box_id(vm_ref))})
 
 
 @app.get("/api/prized/tunnel/status")
@@ -1096,9 +1227,8 @@ def legacy_tunnel_status():
     if not vm_ref:
         return jsonify({"ok": False, "error": "vm_id query parameter is required"}), 400
     box_id = resolve_box_id(vm_ref)
-    payload = api("GET", f"/boxes/{box_id}/port-shares")
-    shares = (payload.get("shares") if isinstance(payload, dict) else None) or []
-    return jsonify({"ok": True, "tunnel": shares[0] if shares else None, "shares": shares})
+    tunnels = list_tunnels(box_id)
+    return jsonify({"ok": True, "tunnel": tunnels[0] if tunnels else None, "tunnels": tunnels})
 
 
 if __name__ == "__main__":
