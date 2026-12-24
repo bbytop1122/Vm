@@ -343,6 +343,14 @@ HTML_TEMPLATE = """
     .warn div { margin-bottom: 4px; }
     .err { color: var(--red); }
     #tunnelCard { display: none; border-color: rgba(6,182,212,0.55); }
+    .tunnel-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+    .tunnel-row:last-child { margin-bottom: 0; }
+    .tunnel-link { color: #22d3ee; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.84rem; text-decoration: none; border-bottom: 1px dashed rgba(34,211,238,0.5); word-break: break-all; }
+    .tunnel-link:hover { color: #67e8f9; border-bottom-color: #67e8f9; }
+    .tunnel-open { background: var(--cyan); color: #083344; padding: 4px 9px; border-radius: 6px; font-size: 0.76rem; font-weight: 700; text-decoration: none; }
+    .tunnel-open:hover { opacity: 0.9; }
+    .tunnel-state { color: var(--muted); font-size: 0.78rem; }
+    #tunnelStatusBox { max-height: 220px; }
     #terminalCard { display: none; border-color: rgba(245,158,11,0.5); }
     .term-screen { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 14px; height: 300px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; line-height: 1.45; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; margin-bottom: 12px; }
     .term-cmd-line { color: #4ade80; font-weight: 600; }
@@ -396,7 +404,7 @@ HTML_TEMPLATE = """
         <button class="btn-stop" onclick="revokeAllShares()">Stop All</button>
       </div>
 
-      <pre id="tunnelStatusBox">Select a box and a port to start a Cloudflare tunnel.</pre>
+      <div id="tunnelStatusBox" class="tunnel-status"><span class="tunnel-state">Select a box and a port to start a Cloudflare tunnel.</span></div>
     </div>
 
     <div id="terminalCard" class="card">
@@ -596,12 +604,30 @@ HTML_TEMPLATE = """
       document.getElementById('tunnelCard').style.display = 'none';
     }
 
+    function tunnelStatusHtml(tunnels) {
+      if (!tunnels.length) {
+        return '<span class="tunnel-state">No Cloudflare tunnels running on this box.</span>';
+      }
+      return tunnels.map(t => {
+        const state = t.alive ? 'running' : 'stopped';
+        const pidTxt = t.pid ? `pid ${t.pid}` : 'no pid';
+        const link = t.url
+          ? `<a class="tunnel-link" href="${escapeHtml(t.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t.url)}</a>
+             <a class="tunnel-open" href="${escapeHtml(t.url)}" target="_blank" rel="noopener noreferrer">Open</a>`
+          : '<span class="tunnel-state">no URL yet</span>';
+        return `<div class="tunnel-row"><span class="mono">port ${escapeHtml(t.port ?? '?')}</span>${link}<span class="tunnel-state">${state} &middot; ${pidTxt}</span></div>`;
+      }).join('');
+    }
+
     async function createShare() {
       if (!activeShare.id) return;
       const port = parseInt(document.getElementById('tunnelPortInput').value, 10);
       const box = document.getElementById('tunnelStatusBox');
-      if (!port || port < 1 || port > 65535) { box.textContent = 'Error: port must be 1-65535.'; return; }
-      box.textContent = `Starting Cloudflare tunnel for ${activeShare.id} on port ${port}…\n(first start can take 10-20s while cloudflared registers)`;
+      if (!port || port < 1 || port > 65535) {
+        box.innerHTML = '<span class="tunnel-state err">Error: port must be 1-65535.</span>';
+        return;
+      }
+      box.innerHTML = `<span class="tunnel-state">Starting Cloudflare tunnel for ${escapeHtml(activeShare.id)} on port ${port}… (first start can take 10-20s)</span>`;
       try {
         const res = await fetch('/api/tunnels', {
           method: 'POST',
@@ -609,11 +635,15 @@ HTML_TEMPLATE = """
           body: JSON.stringify({ vm_id: activeShare.id, port })
         });
         const data = await res.json();
-        box.textContent = data.ok
-          ? `Tunnel ready:\\n${data.tunnel.url}\\n\\nport ${data.tunnel.port} on ${data.vm_id}`
-          : `Failed: ${data.error}`;
+        if (!data.ok) {
+          box.innerHTML = `<span class="tunnel-state err">Failed: ${escapeHtml(data.error)}</span>`;
+        } else {
+          const replaced = (data.tunnel.replaced || []).length;
+          const note = replaced ? `<div class="tunnel-state">replaced ${replaced} previous tunnel${replaced > 1 ? 's' : ''}</div>` : '';
+          box.innerHTML = tunnelStatusHtml([{ ...data.tunnel, alive: true }]) + note;
+        }
       } catch (err) {
-        box.textContent = 'Request error: ' + err.message;
+        box.innerHTML = `<span class="tunnel-state err">Request error: ${escapeHtml(err.message)}</span>`;
       }
       refreshShares();
     }
@@ -624,13 +654,13 @@ HTML_TEMPLATE = """
       try {
         const res = await fetch(`/api/tunnels?vm_id=${encodeURIComponent(activeShare.id)}`);
         const data = await res.json();
-        if (!data.ok) { box.textContent = `Failed: ${data.error}`; return; }
-        const tunnels = data.tunnels || [];
-        box.textContent = tunnels.length
-          ? tunnels.map(t => `port ${t.port} → ${t.url} (${t.alive ? 'running' : 'stopped'}, pid ${t.pid})`).join('\\n')
-          : 'No Cloudflare tunnels running on this box.';
+        if (!data.ok) {
+          box.innerHTML = `<span class="tunnel-state err">Failed: ${escapeHtml(data.error)}</span>`;
+          return;
+        }
+        box.innerHTML = tunnelStatusHtml(data.tunnels || []);
       } catch (err) {
-        box.textContent = 'Status check failed: ' + err.message;
+        box.innerHTML = `<span class="tunnel-state err">Status check failed: ${escapeHtml(err.message)}</span>`;
       }
     }
 
@@ -640,9 +670,11 @@ HTML_TEMPLATE = """
       try {
         const res = await fetch(`/api/tunnels?vm_id=${encodeURIComponent(activeShare.id)}`, { method: 'DELETE' });
         const data = await res.json();
-        box.textContent = data.ok ? 'Stopped all Cloudflare tunnels on this box.' : `Failed: ${data.error}`;
+        box.innerHTML = data.ok
+          ? '<span class="tunnel-state">Stopped all Cloudflare tunnels on this box.</span>'
+          : `<span class="tunnel-state err">Failed: ${escapeHtml(data.error)}</span>`;
       } catch (err) {
-        box.textContent = 'Stop failed: ' + err.message;
+        box.innerHTML = `<span class="tunnel-state err">Stop failed: ${escapeHtml(err.message)}</span>`;
       }
       refreshShares();
     }
@@ -1066,7 +1098,26 @@ def list_tunnels(box_id: str) -> list[dict]:
 
 
 def start_tunnel(box_id: str, port: int) -> dict:
-    """Start a quick tunnel and wait for its trycloudflare URL."""
+    """Start a quick tunnel and wait for its trycloudflare URL.
+
+    Only one tunnel is kept per box: every tunnel already running on the box
+    is stopped first, whatever port it was on, so starting a new one always
+    replaces the old one.
+    """
+    killed = []
+    try:
+        existing = list_tunnels(box_id)
+    except PrizedAPIError as exc:
+        add_log("WARN", "tunnel", f"pre-start list on {box_id} failed: {exc}")
+        existing = []
+
+    live = [t for t in existing if t.get("alive")]
+    if live:
+        ports = ", ".join(str(t.get("port")) for t in live)
+        add_log("INFO", "tunnel", f"replacing tunnel(s) on port {ports} with port {port} for {box_id}")
+        stop_tunnel(box_id)
+        killed = live
+
     script = f"""D=$HOME/.cloudflared-logs
 mkdir -p "$D"
 rm -f "$D/t{port}.pid" "$D/t{port}.log" "$D/t{port}.meta"
@@ -1115,7 +1166,7 @@ cat "$D/t{port}.meta"
 """
     _box_sh(box_id, meta_script, timeout=25)
     add_log("INFO", "tunnel", f"Tunnel up on {box_id}: {url} -> localhost:{port}")
-    return {"port": port, "url": url, "box_id": box_id, "alive": True}
+    return {"port": port, "url": url, "box_id": box_id, "alive": True, "replaced": killed}
 
 
 def stop_tunnel(box_id: str, port: int | None = None) -> dict:
